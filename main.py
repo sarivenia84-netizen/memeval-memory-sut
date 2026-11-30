@@ -5,7 +5,32 @@ Reads /input/<id>.in, writes /output/<id>.out: a ranked JSON array of evidence i
 Pipeline: eligibility filter -> fuzzy-tokenized BM25 over content + canonical/alias
 fields -> threshold gate that answers [] when nothing rises to the level of evidence.
 """
-import json, os, re, sys
+import json, os, re, sys, math
+
+# ---------- CONFIG ----------
+
+# BM25 parameters
+K1 = 1.4
+B = 0.72
+
+# Scoring weights
+NAME_HIT_BONUS = 2.5
+SCORE_FLOOR = 3.05
+FUZZY_WEIGHT = 0.5
+
+# Fuzzy matching parameters
+FUZZY_MIN_LEN = 4
+FUZZY_PREFIX_MIN = 4
+
+# Concept matching
+CONCEPT_GROUP_WEIGHT = 0.8
+
+# Top-k limits
+TOP_K_MAX = 10
+
+# Score thresholds
+CONCEPT_SCORE_THRESHOLD = 0.45
+LEXICAL_SCORE_THRESHOLD = SCORE_FLOOR
 
 # ---------- IO ----------
 
@@ -134,6 +159,9 @@ def close_match(word, vocab):
 CONCEPTS = [
     {'city', 'town', 'village', 'country', 'hometown'},
     {'live', 'lives', 'lived', 'living', 'moved', 'move', 'moving', 'relocated', 'relocate', 'based', 'resident', 'resides', 'reside'},
+    {'tool', 'tools', 'utility', 'utilities', 'instrument', 'device', 'gadget', 'appliance'},
+    {'error', 'errors', 'exception', 'exceptions', 'bug', 'fault', 'issue', 'problem', 'fail', 'failed'},
+    {'deploy', 'deployment', 'deployed', 'deploying', 'host', 'hosting', 'cloud', 'server', 'launch'},
 ]
 
 CONCEPT_OF = {}
@@ -157,7 +185,7 @@ SCORE_FLOOR = 3.05
 def score_events(qtoks, events):
     n = len(events)
     if n == 0:
-        return []
+        return [], 0.0
     docs = []
     vocab = set()
     for e in events:
@@ -241,6 +269,137 @@ def score_events(qtoks, events):
 
 # ---------- answer ----------
 
+def eligible_events(events, user, qscopes):
+    """Return events that pass the eligibility filter.
+
+    An event is eligible if:
+    - its owner matches the requested user
+    - its epistemic_status is not superseded/archived/retracted
+    - it has no superseded_by field
+    - it has no resolved_at field
+    - its type is not 'question'
+    - it is not pinned
+    - its scope does not contain 'user:universal'
+    - its scope intersects with qscopes (if qscopes provided)
+    """
+    elig = []
+    for e in events:
+        a = e.get('attributes') or {}
+        if e.get('owner') != user:
+            continue
+        st = a.get('epistemic_status') or 'active'
+        if st in ('superseded', 'archived', 'retracted'):
+            continue
+        if a.get('superseded_by'):
+            continue
+        if a.get('resolved_at'):
+            continue
+        t = a.get('type') or ''
+        if 'question' in str(t):
+            continue
+        if a.get('pinned'):
+            continue
+        scopes = a.get('scope')
+        if scopes:
+            if 'user:universal' in scopes:
+                continue
+            if qscopes and not any(s in scopes for s in qscopes):
+                continue
+        elig.append(e)
+    return elig
+
+
+def rank_events(qtoks, events):
+    """Rank events by relevance to the query using BM25 + concept matching.
+
+    Returns a list of (score, index) tuples sorted by descending score,
+    and the best conceptual match weight (or 0 if none).
+    """
+    elig = events
+    n = len(elig)
+    if n == 0:
+        return [], 0.0
+    docs = []
+    vocab = set()
+    for e in elig:
+        a = e.get('attributes') or {}
+        fields = [toks(e.get('content') or '')]
+        fields += field_weight(a, ['canonical_name'], 3)
+        fields += field_weight(a, ['aliases'], 2)
+        fields += field_weight(a, ['type'], 1)
+        flat = []
+        for f in fields:
+            flat.extend(f)
+        docs.append(flat)
+        vocab.update(set(flat))
+    # resolve each query token to a matched vocabulary token with a weight:
+    # exact 1.0, same concept group 0.8, typo/prefix fuzzy 0.5
+    qmatch = {}
+    for q in qtoks:
+        if q in vocab:
+            qmatch[q] = (q, 1.0)
+    for q in set(qtoks):
+        if q in qmatch:
+            continue
+        g = concept_of(q)
+        if g is not None:
+            hit = next((v for v in vocab if concept_of(v) == g), None)
+            if hit is not None:
+                qmatch[q] = (hit, CONCEPT_GROUP_WEIGHT)
+                continue
+        m = close_match(q, vocab)
+        if m is not None:
+            qmatch[q] = (m, FUZZY_WEIGHT)
+    best_w = max((w for _, w in qmatch.values()), default=0.0)
+    df = {}
+    for d in docs:
+        for t in set(d):
+            df[t] = df.get(t, 0) + 1
+    avg = sum(len(d) for d in docs) / n
+    out = []
+    qset = {}
+    for q in qtoks:
+        qset[q] = qset.get(q, 0) + 1
+    for i, d in enumerate(docs):
+        s = 0.0
+        cnt = {}
+        for t in d:
+            cnt[t] = cnt.get(t, 0) + 1
+        wsum = 0.0
+        wtotal = 0.0
+        for q, qn in qset.items():
+            m = qmatch.get(q)
+            wtotal += qn
+            if m is None:
+                continue
+            target, w = m
+            tf = cnt.get(target)
+            if tf:
+                wsum += qn * w
+                idf = math.log(1 + (n - df[target] + 0.5) / (df[target] + 0.5))
+                s += qn * w * idf * tf * (K1 + 1) / (tf + K1 * (1 - B + B * len(d) / avg))
+        # bonus when the query hits a canonical name or alias exactly
+        a = elig[i].get('attributes') or {}
+        named = []
+        for fld in ('canonical_name', 'aliases'):
+            v = a.get(fld)
+            items = [v] if isinstance(v, str) else (v or [])
+            for item in items:
+                if isinstance(item, str):
+                    it = toks(item)
+                    for q in qset:
+                        m = qmatch.get(q)
+                        if m and m[0] in it:
+                            named.append(q)
+        if wsum > 0:
+            s *= 0.85 + 0.15 * wsum / max(0.001, wtotal)
+            if named:
+                s += NAME_HIT_BONUS * len(set(named))
+            out.append((s, i))
+    out.sort(key=lambda x: (-x[0], x[1]))
+    return out, best_w
+
+
 def answer_case(case):
     events = case.get('events') or []
     req = case.get('request') or {}
@@ -249,21 +408,21 @@ def answer_case(case):
     qtext = req.get('query') or ''
     top_k = (req.get('budget') or {}).get('top_k') or 10
     qtoks = toks(qtext)
-    elig = [e for e in events if eligible(e, user, qscopes)]
+    elig = eligible_events(events, user, qscopes)
     if not qtoks:
         return []
-    ranked, wmode = score_events(qtoks, elig)
+    ranked, wmode = rank_events(qtoks, elig)
     if not ranked:
         return []
     # a weak, purely conceptual overlap (no lexical or fuzzy match) only counts
     # when it is the best available signal in a small store
     top = ranked[0][0]
-    only_concept = wmode <= 0.8
-    if top < (0.45 if only_concept else SCORE_FLOOR):
+    only_concept = wmode <= CONCEPT_GROUP_WEIGHT
+    if top < (CONCEPT_SCORE_THRESHOLD if only_concept else LEXICAL_SCORE_THRESHOLD):
         return []
-    top_k = min(top_k, 10)
+    top_k = min(top_k, TOP_K_MAX)
     ans = []
-    cut = max(0.45 if only_concept else SCORE_FLOOR * 0.45, top * 0.35)
+    cut = max(CONCEPT_SCORE_THRESHOLD if only_concept else LEXICAL_SCORE_THRESHOLD * 0.45, top * 0.35)
     for s, i in ranked:
         if len(ans) >= top_k:
             break

@@ -399,6 +399,11 @@ def score_events(qtoks, events):
 # ---------- answer ----------
 
 def answer_case(case):
+    """Run one memeval case: read the events and request, rank eligible events,
+    and return a ranked JSON array of evidence event ids.
+
+    The result is ``[]`` when nothing clears the evidence gate.
+    """
     events = case.get('events') or []
     req = case.get('request') or {}
     user = req.get('user')
@@ -406,10 +411,10 @@ def answer_case(case):
     qtext = req.get('query') or ''
     top_k = (req.get('budget') or {}).get('top_k') or 10
     qtoks = toks(qtext)
-    elig = [e for e in events if eligible(e, user, qscopes)]
+    elig = eligible_events(events, user, qscopes)
     if not qtoks:
         return []
-    ranked, wmode = score_events(qtoks, elig)
+    ranked, wmode = rank_events(qtoks, elig)
     if not ranked:
         return []
     # a weak, purely conceptual overlap (no lexical or fuzzy match) only counts
@@ -420,7 +425,10 @@ def answer_case(case):
         return []
     top_k = min(top_k, TOP_K_MAX)
     ans = []
-    cut = max(CONCEPT_SCORE_THRESHOLD if only_concept else LEXICAL_SCORE_THRESHOLD * 0.45, top * 0.35)
+    cut = max(
+        CONCEPT_SCORE_THRESHOLD if only_concept else LEXICAL_SCORE_THRESHOLD * 0.45,
+        top * 0.35,
+    )
     for s, i in ranked:
         if len(ans) >= top_k:
             break
